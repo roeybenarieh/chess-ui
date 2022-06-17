@@ -37,6 +37,57 @@ A replayed game in progress. The move list on the right shows each move:
 - **Encrypted messages:** the server encrypts its messages to the client with RSA. Client-to-server
   messages are not encrypted yet (decryption is commented out in `ManageClients.cs`).
 
+## Remembered sign-in on the web
+
+After a successful password, email-code and CAPTCHA verification, the web client
+remembers the login for **30 days** using a `Secure`, `HttpOnly`, `SameSite=Strict`
+cookie. Only a hash of the separate remembered-login credential is stored in
+PostgreSQL, so it survives a server restart without keeping a game session alive.
+When it expires, sign in again normally. Reloading the page or restarting the
+server restores the login, **not an in-progress game**; short network interruptions
+can still use the existing five-minute game reconnect.
+
+The **sign out** button revokes remembered logins for the account on all devices
+and clears this browser's cookie. Other devices that are already connected can
+remain signed in until their live sessions end. Changing the password also revokes
+remembered logins. Finish or resign an active game before signing out. On a
+shared device, sign out when finished.
+
+The web site needs HTTPS (HTTP on localhost is supported for development). The web
+proxy must route both `/ws` and `/session` to the bridge and preserve the host and
+external scheme. The included Compose/Caddy configuration does this. If the nginx
+image is behind a TLS-terminating proxy, restrict access to nginx to that trusted
+proxy, and configure it to overwrite `X-Forwarded-Proto` with the real scheme.
+The bridge-to-server TCP connection uses the existing unencrypted legacy protocol:
+keep that network private and trusted.
+
+Cookie attribute reference: [MDN `Set-Cookie`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie).
+
+On startup the server creates the remembered-login table and indexes if missing,
+and installs the existing login/password database functions only if they are
+absent (it does not replace administrator-provisioned functions). The database
+role therefore needs permission to create these objects on first startup; an
+administrator can provision them beforehand for a restricted runtime role.
+
+### Tests
+
+Run browser-client tests with `node --test web/*.test.cjs`. Run the bridge tests
+with Python, `websockify==0.13.0`, and `websocket-client` installed:
+
+```sh
+python3 -m unittest discover -s bridge -p 'test_*.py'
+```
+
+`tests/RememberedTokenTest.cs` tests token generation without a database.
+`tests/RememberedLoginDbTest.cs` and `tests/RememberedLoginProtocolTest.cs`
+exercise PostgreSQL and real TCP connections. **Use an empty disposable database**
+for these tests: the database test creates tables and changes passwords. Configure
+`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, and `DB_PASSWORD`, and install the
+PostgreSQL Unicode ODBC driver. Compile the database test together with `DBH.cs`
+and `RememberedToken.cs`, then run the protocol test against the same database,
+referencing the built server assembly. `tests/RestrictedDatabaseStartupTest.cs`
+can additionally verify startup using a pre-provisioned restricted database role.
+
 ## Architecture
 
 | Part           | Folder              | Tech                               | Runs on                                          |

@@ -33,6 +33,119 @@ namespace chess_air_Server
                 return cmd.ExecuteNonQuery();
         }
 
+        // Idempotent migration: init.sql runs only for new PostgreSQL volumes.
+        // Older installations may already have administrator-provisioned functions.
+        // Only install missing ones; never replace an existing function or its grants.
+        internal static void InitializeAuthenticationFunctions()
+        {
+            Execute(@"
+                DO $migration$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_catalog.pg_proc p
+                        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+                        WHERE n.nspname = 'public' AND p.proname = 'check_login' AND p.pronargs = 2
+                    ) THEN
+                        EXECUTE $create$
+                            CREATE FUNCTION public.check_login(p_username text, p_password text)
+                            RETURNS integer LANGUAGE sql SECURITY DEFINER
+                            SET search_path = pg_catalog, public
+                            AS $body$
+                                SELECT COALESCE(
+                                    (SELECT MIN(id) FROM public.users
+                                     WHERE username = p_username AND password = p_password
+                                     HAVING COUNT(*) = 1), -1)
+                            $body$
+                        $create$;
+                        REVOKE ALL ON FUNCTION public.check_login(text, text) FROM PUBLIC;
+                    END IF;
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_catalog.pg_proc p
+                        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+                        WHERE n.nspname = 'public' AND p.proname = 'set_password' AND p.pronargs = 2
+                    ) THEN
+                        EXECUTE $create$
+                            CREATE FUNCTION public.set_password(p_username text, p_password text)
+                            RETURNS integer LANGUAGE plpgsql SECURITY DEFINER
+                            SET search_path = pg_catalog, public
+                            AS $body$
+                            DECLARE affected integer;
+                            BEGIN
+                                UPDATE public.users SET password = p_password, change_password = CURRENT_DATE
+                                WHERE username = p_username;
+                                GET DIAGNOSTICS affected = ROW_COUNT;
+                                RETURN affected;
+                            END;
+                            $body$
+                        $create$;
+                        REVOKE ALL ON FUNCTION public.set_password(text, text) FROM PUBLIC;
+                    END IF;
+                END
+                $migration$");
+        }
+
+        internal static void InitializeRememberedLogins()
+        {
+            // Avoid CREATE IF NOT EXISTS on every start: PostgreSQL still checks
+            // schema CREATE permissions even when the table already exists.
+            if (Convert.ToInt32(Scalar("SELECT CASE WHEN to_regclass('public.remembered_logins') IS NULL THEN 1 ELSE 0 END")) == 1)
+                Execute(@"CREATE TABLE IF NOT EXISTS public.remembered_logins (
+                    token_hash VARCHAR(64) PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+                    expires_at TIMESTAMP WITH TIME ZONE NOT NULL
+                )");
+            if (Convert.ToInt32(Scalar("SELECT CASE WHEN to_regclass('public.remembered_logins_expiry_idx') IS NULL THEN 1 ELSE 0 END")) == 1)
+                Execute("CREATE INDEX IF NOT EXISTS remembered_logins_expiry_idx ON public.remembered_logins (expires_at)");
+            if (Convert.ToInt32(Scalar("SELECT CASE WHEN to_regclass('public.remembered_logins_user_idx') IS NULL THEN 1 ELSE 0 END")) == 1)
+                Execute("CREATE INDEX IF NOT EXISTS remembered_logins_user_idx ON public.remembered_logins (user_id)");
+            Execute("DELETE FROM public.remembered_logins WHERE expires_at <= CURRENT_TIMESTAMP");
+        }
+
+        internal static void StoreRememberedLogin(int userId, string token)
+        {
+            if (!RememberedToken.IsValid(token))
+                throw new ArgumentException("Invalid remembered-login token.", "token");
+            using (OdbcConnection connection = Open())
+            {
+                using (OdbcCommand cleanup = new OdbcCommand(
+                    "DELETE FROM public.remembered_logins WHERE expires_at <= CURRENT_TIMESTAMP", connection))
+                    cleanup.ExecuteNonQuery();
+                using (OdbcCommand cmd = new OdbcCommand(
+                    @"INSERT INTO public.remembered_logins (token_hash, user_id, expires_at)
+                      VALUES (?, ?, CURRENT_TIMESTAMP + (? * INTERVAL '1 day'))", connection))
+                {
+                    cmd.Parameters.Add("hash", OdbcType.VarChar, 64).Value = RememberedToken.Hash(token);
+                    cmd.Parameters.Add("userId", OdbcType.Int).Value = userId;
+                    cmd.Parameters.Add("days", OdbcType.Int).Value = RememberedToken.LifetimeDays;
+                    cmd.ExecuteNonQuery();
+                }
+            }
+        }
+
+        internal static int FindRememberedUser(string token)
+        {
+            if (!RememberedToken.IsValid(token))
+                return -1;
+            using (OdbcConnection connection = Open())
+            using (OdbcCommand cmd = new OdbcCommand(
+                "SELECT user_id FROM public.remembered_logins WHERE token_hash = ? AND expires_at > CURRENT_TIMESTAMP", connection))
+            {
+                cmd.Parameters.Add("hash", OdbcType.VarChar, 64).Value = RememberedToken.Hash(token);
+                object userId = cmd.ExecuteScalar();
+                return userId == null || userId == DBNull.Value ? -1 : Convert.ToInt32(userId);
+            }
+        }
+
+        internal static void RevokeRememberedLogins(int userId)
+        {
+            using (OdbcConnection connection = Open())
+            using (OdbcCommand cmd = new OdbcCommand("DELETE FROM public.remembered_logins WHERE user_id = ?", connection))
+            {
+                cmd.Parameters.Add("userId", OdbcType.Int).Value = userId;
+                cmd.ExecuteNonQuery();
+            }
+        }
+
         //username and password are hashed in the database
 
         /// <summary>
@@ -203,11 +316,31 @@ namespace chess_air_Server
         {
             if (checkForSQLInjection(username) || checkForSQLInjection(new_password))
                 return false;
-            String stm = "select set_password('" + gethash(username) + "', '" + gethash(new_password) + "')";
-            int rows = Convert.ToInt32(Scalar(stm));
-            if (rows == 1)
+            // Keep the password change and revocation atomic: an old device must not
+            // remain trusted if the second database operation fails.
+            using (OdbcConnection connection = Open())
+            using (OdbcTransaction transaction = connection.BeginTransaction())
+            {
+                using (OdbcCommand cmd = new OdbcCommand("select set_password(?, ?)", connection, transaction))
+                {
+                    cmd.Parameters.Add("username", OdbcType.VarChar, 128).Value = gethash(username);
+                    cmd.Parameters.Add("password", OdbcType.VarChar, 128).Value = gethash(new_password);
+                    if (Convert.ToInt32(cmd.ExecuteScalar()) != 1)
+                    {
+                        transaction.Rollback();
+                        return false;
+                    }
+                }
+                using (OdbcCommand cmd = new OdbcCommand(
+                    "DELETE FROM public.remembered_logins WHERE user_id IN (SELECT id FROM users WHERE username = ?)",
+                    connection, transaction))
+                {
+                    cmd.Parameters.Add("username", OdbcType.VarChar, 128).Value = gethash(username);
+                    cmd.ExecuteNonQuery();
+                }
+                transaction.Commit();
                 return true;
-            return false;
+            }
         }
 
         /// <summary>

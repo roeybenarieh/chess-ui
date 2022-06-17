@@ -9,11 +9,39 @@ const el = (tag, props) => Object.assign(document.createElement(tag), props)
 let ws, rsa, connecting = false
 let token = null // session id from the server after login; sent on reconnect so the server continues the same session
 let received = '' // every message ends with '\n'; a WebSocket frame can hold several messages or part of one
+let signingOut = false, finishingLogout = false
+let cookieWork = Promise.resolve()
 const handlers = {}
 const send = msg => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false
     ws.send(new TextEncoder().encode(msg + '\n'))
     return true
+}
+
+// The persistent credential is handed to the same-origin bridge once; afterwards
+// only the HttpOnly cookie, not localStorage or JavaScript, retains it.
+function updateRememberedCookie(method, value) {
+    const operation = cookieWork.then(async () => {
+        const options = { method, credentials: 'same-origin', mode: 'same-origin', cache: 'no-store' }
+        if (value) {
+            options.headers = { 'Content-Type': 'text/plain' }
+            options.body = value
+        }
+        const response = await fetch('/session', options)
+        if (!response.ok) throw new Error('cookie request failed')
+    })
+    cookieWork = operation.catch(() => {})
+    return operation
+}
+
+function setRestorePending(pending) {
+    $('loginbutton').disabled = pending
+    $('registration').disabled = pending
+}
+
+function showStatus(message) {
+    $('status').textContent = message
+    $('status').hidden = false
 }
 
 // the connection can drop (phone suspends the page, network change): reconnect and resume the session
@@ -28,15 +56,24 @@ async function connect() {
     sock.onopen = () => {
         connecting = false
         send('public key:' + rsa.xml) // the server encrypts everything it sends with this key
-        if (token) send('###resume###' + token)
-        $('status').hidden = true
+        if (token) {
+            send('###resume###' + token)
+        } else {
+            setRestorePending(true)
+            showStatus('checking remembered sign-in...')
+            // The bridge substitutes the HttpOnly cookie, if present.
+            send('###remembered-login###')
+        }
     }
     sock.onclose = () => {
         if (sock !== ws) return // replaced by a newer connection
+        if (finishingLogout) return
         connecting = false
+        signingOut = false
+        $('signout').disabled = false
         resetLoginPending()
-        $('status').textContent = 'reconnecting to the server...'
-        $('status').hidden = false
+        $('registration').disabled = false
+        showStatus('reconnecting to the server...')
         setTimeout(connect, 2000)
     }
     sock.onmessage = e => {
@@ -48,21 +85,60 @@ async function connect() {
             if (text.startsWith('public key:')) continue
             const msg = rsa.decrypt(text)
             if (msg.startsWith('session:')) token = msg.slice(8)
+            else if (msg.startsWith('remember:')) {
+                const credential = msg.slice(9)
+                if (/^[0-9a-f]{64}$/.test(credential))
+                    updateRememberedCookie('POST', credential).catch(() =>
+                        showStatus('Signed in, but this browser could not remember your login.'))
+            }
             else if (msg === 'resume failed') {
                 token = null
-                $('status').textContent = 'your session expired, refresh the page to log in again'
-                $('status').hidden = false
+                // Start a new game session from the remembered credential, if any.
+                location.reload()
             }
-            else if (msg !== 'resumed') handlers[document.querySelector('.form:not([hidden])').id](msg) // the form can change mid-frame
+            else if (msg === 'resumed') $('status').hidden = true
+            else if (msg === 'remembered login absent') {
+                setRestorePending(false)
+                $('status').hidden = true
+            } else if (msg === 'remembered login expired') {
+                updateRememberedCookie('DELETE').catch(() => {}).then(() => {
+                    if (sock !== ws) return
+                    setRestorePending(false)
+                    showStatus('Your saved sign-in expired. Please log in again.')
+                })
+            } else if (msg === 'remembered login unavailable') {
+                setRestorePending(false)
+                showStatus('Could not restore sign-in. Please try again later or log in.')
+            } else if (msg === 'remembered login done') {
+                setRestorePending(false)
+                $('status').hidden = true
+                startChess()
+            } else if (msg === 'remember unavailable') {
+                showStatus('Signed in, but this browser could not remember your login.')
+            } else if (msg === 'remembered logout failed') {
+                signingOut = false
+                $('signout').disabled = false
+                showStatus('Could not sign out. Please try again.')
+            } else if (msg === 'remembered logout done') {
+                finishingLogout = true
+                updateRememberedCookie('DELETE').catch(() => {}).then(() => {
+                    send('###quit###')
+                    token = null
+                    sock.close()
+                    location.reload()
+                })
+            } else handlers[document.querySelector('.form:not([hidden])').id](msg) // the form can change mid-frame
         }
     }
 }
 
 // a suspended phone browser leaves its socket dead: when the page is shown again, replace the socket and resume
 document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible' || connecting) return
+    if (document.visibilityState !== 'visible' || connecting || finishingLogout) return
     const old = ws
     ws = null
+    signingOut = false
+    $('signout').disabled = false
     resetLoginPending()
     if (old) old.close()
     connect()
@@ -136,6 +212,8 @@ handlers.login = t => {
         }
     } else if (t === 'code done') {
         loginOut('login completed, starting game...')
+        $('password').value = ''
+        send('###remember-device###')
         startChess()
     } else if (t === 'code incorect') loginOut('the verefication code is incorrect ')
     else if (t === 'captcha incorect') loginOut('the captcha is incorrect ')
@@ -312,6 +390,17 @@ function startChess() {
 }
 
 $('resign').onclick = () => { if (inGame) send('###resignation###') }
+$('signout').onclick = () => {
+    if (signingOut) return
+    if (inGame) {
+        showStatus('Please finish or resign your game before signing out.')
+        return
+    }
+    if (send('###forget-remembered###')) {
+        signingOut = true
+        $('signout').disabled = true
+    } else showStatus('Connect to the server before signing out.')
+}
 $('playai').onclick = () => send('###ready_to_play_vs_ai###')
 $('play_friend').onclick = () => {
     if ($('play_friend').textContent !== 'play vs friend') return

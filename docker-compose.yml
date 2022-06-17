@@ -3,7 +3,7 @@
 # Free-tier deployment (Oracle Cloud Always Free Ampere A1, arm64):
 #   postgres  - database (SQL Server has no arm64 build; Postgres does)
 #   server    - C# server (Mono), listens on port 500
-#   bridge    - websockify: WebSocket <-> TCP, so browsers can use the server's raw TCP protocol
+#   bridge    - WebSocket <-> TCP and the remembered-login cookie endpoint
 #   web       - Caddy: serves the browser client (./web) and proxies /ws to the bridge,
 #               with an automatic HTTPS certificate for SITE_ADDRESS
 
@@ -46,11 +46,9 @@ services:
     restart: unless-stopped
 
   bridge:
-    build:
-      dockerfile_inline: |
-        FROM python:3.13-alpine
-        RUN pip install --no-cache-dir websockify
-    command: ["websockify", "6080", "server:500"]
+    build: ./bridge
+    environment:
+      CHESS_SERVER_HOST: server
     depends_on:
       - server
     restart: unless-stopped
@@ -78,7 +76,8 @@ configs:
       ${SITE_ADDRESS:-localhost} {
         encode gzip
         header Cache-Control no-cache
-        reverse_proxy /ws bridge:6080
+        @bridge path /ws /session
+        reverse_proxy @bridge bridge:6080
         root * /srv
         file_server
       }

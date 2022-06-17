@@ -41,3 +41,13 @@ test('failed login permits another attempt', () => {
     page.element('loginbutton').onclick()
     assert.equal(page.sent.length, 2)
 })
+
+test('a remembered-device credential is requested only after verification succeeds', () => {
+    const page = loginPage()
+    page.element('loginbutton').onclick()
+    page.handlers.login('login done')
+    page.handlers.login('code incorect')
+    assert.equal(page.sent.some(message => message === '###remember-device###'), false)
+    page.handlers.login('code done')
+    assert.equal(page.sent.at(-1), '###remember-device###')
+})

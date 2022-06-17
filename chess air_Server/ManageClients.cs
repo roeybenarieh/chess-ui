@@ -274,6 +274,75 @@ namespace chess_air_Server
             received = "";
         }
 
+        // A browser requests this only after the ordinary email/CAPTCHA check.
+        // The desktop protocol is unchanged and never receives a remembered credential.
+        private void RememberDevice()
+        {
+            if (!verified)
+                return;
+            try
+            {
+                string token = RememberedToken.Create();
+                DBH.StoreRememberedLogin(client_id, token);
+                SendMessage("remember:" + token);
+            }
+            catch (Exception)
+            {
+                // Remembering is optional; an outage must not break the current login.
+                SendMessage("remember unavailable");
+            }
+        }
+
+        private void LoginWithRememberedToken(string token)
+        {
+            // Never replace a partially or fully authenticated live session.
+            if (session_token != null || verified)
+                return;
+            if (String.IsNullOrEmpty(token))
+            {
+                SendMessage("remembered login absent");
+                return;
+            }
+            try
+            {
+                int userId = DBH.FindRememberedUser(token);
+                if (userId < 0)
+                {
+                    SendMessage("remembered login expired");
+                    return;
+                }
+
+                // A remembered login creates a fresh game session. The persistent
+                // credential never becomes the short-lived game reconnect token.
+                client_id = userId;
+                verified = true;
+                session_token = Guid.NewGuid().ToString("N");
+                lock (SessionLock) { Sessions[session_token] = this; }
+                SendMessage("session:" + session_token);
+                SendMessage("remembered login done");
+            }
+            catch (Exception)
+            {
+                // Do not delete a valid cookie during a temporary database outage.
+                SendMessage("remembered login unavailable");
+            }
+        }
+
+        private void ForgetRememberedDevices()
+        {
+            if (!verified)
+                return;
+            try
+            {
+                DBH.RevokeRememberedLogins(client_id);
+                SendMessage("remembered logout done");
+            }
+            catch (Exception)
+            {
+                SendMessage("remembered logout failed");
+            }
+        }
+
         /// <summary>
         /// handle one message from the client
         /// </summary>
@@ -293,8 +362,14 @@ namespace chess_air_Server
                 // generate additional codes or send more emails on this session.
                 if (messageReceived.StartsWith("###login###") && session_token != null)
                     return;
-                Console.WriteLine(messageReceived);
-                if (messageReceived.StartsWith("###login###"))// window1- login
+                // Authentication messages may contain passwords or bearer tokens; do not log them.
+                if (messageReceived == "###remember-device###")
+                    RememberDevice();
+                else if (messageReceived.StartsWith("###remembered-login###"))
+                    LoginWithRememberedToken(messageReceived.Substring("###remembered-login###".Length));
+                else if (messageReceived == "###forget-remembered###")
+                    ForgetRememberedDevices();
+                else if (messageReceived.StartsWith("###login###"))// window1- login
                 {
                     String userdatatmp = messageReceived.Remove(0, 11);
                     String[] userdata = userdatatmp.Split('&');

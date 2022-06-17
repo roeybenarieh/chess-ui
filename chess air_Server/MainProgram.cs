@@ -18,6 +18,9 @@ namespace chess_air_Server
 
         public static void Main(string[] args)
         {
+            // init.sql is only run for new volumes; migrate existing databases as well.
+            DBH.InitializeAuthenticationFunctions();
+            DBH.InitializeRememberedLogins();
             System.Net.IPAddress localAdd = System.Net.IPAddress.Parse(ipAddress);
 
             TcpListener listener = new TcpListener(localAdd, portNo);
