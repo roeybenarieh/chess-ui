@@ -1,0 +1,48 @@
+# A deploy is the decision to publish the k8s values. Push a tag (v1.2.0) or run this workflow by hand.
+name: Deploy
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # A run from any other branch would publish unreviewed values.
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Check that every pinned GHCR image exists
+        run: |
+          refs=$(yq -r '.. | select(kind == "map" and has("repository")) | select(.repository | test("^ghcr.io/")) | .repository + ":" + .tag' k8s/values/*.yaml | grep '^ghcr.io/' | sort -u)
+          missing=0
+          while read -r ref; do
+            if docker buildx imagetools inspect "$ref" > /dev/null 2>&1; then
+              echo "found $ref"
+            else
+              echo "missing $ref" >&2
+              missing=1
+            fi
+          done <<< "$refs"
+          exit "$missing"
+
+      - name: Write the deploy branch that Argo CD follows
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B deploy
+          git push --force origin HEAD:refs/heads/deploy
