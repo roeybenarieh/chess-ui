@@ -1,0 +1,243 @@
+# One release for the chess app: web, bridge, server and postgres. Each controller keeps the
+# pod, container and volume settings it had as its own release. Volumes use advancedMounts,
+# because globalMounts would mount them into every controller.
+serviceAccount:
+  web: {}
+  bridge: {}
+  server: {}
+  postgres: {}
+
+controllers:
+  web:
+    serviceAccount:
+      identifier: web
+    pod:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+    containers:
+      main:
+        image:
+          repository: ghcr.io/roeybenarieh/chess-web
+          tag: sha-40709d1
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 128Mi}
+
+  bridge:
+    serviceAccount:
+      identifier: bridge
+    pod:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+    containers:
+      main:
+        image:
+          repository: ghcr.io/roeybenarieh/chess-bridge
+          tag: sha-40709d1
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 128Mi}
+
+  server:
+    serviceAccount:
+      identifier: server
+    pod:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+    initContainers:
+      copy-captcha:
+        image:
+          repository: ghcr.io/roeybenarieh/chess-server
+          tag: sha-40709d1
+        command: [sh, -c, "cp -r /app/captcha /work/"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+    containers:
+      main:
+        image:
+          repository: ghcr.io/roeybenarieh/chess-server
+          tag: sha-40709d1
+        # the server reads captcha/ and writes log.txt in its working directory; run it from the writable /work volume
+        command: [sh, -c, "cd /work && exec mono '/app/chess air_Server.exe'"]
+        env:
+          SERVER_LISTEN_IP: "0.0.0.0"
+          SERVER_PORT: "500"
+          DB_HOST: chess-postgres
+          DB_PORT: "5432"
+          DB_NAME: chessdb
+          DB_USER: chess_app
+          DB_PASSWORD:
+            valueFrom:
+              secretKeyRef:
+                name: chess-secrets
+                key: APP_DB_PASSWORD
+          SMTP_USER:
+            valueFrom:
+              secretKeyRef:
+                name: chess-secrets
+                key: SMTP_USER
+          SMTP_PASSWORD:
+            valueFrom:
+              secretKeyRef:
+                name: chess-secrets
+                key: SMTP_PASSWORD
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests: {cpu: 50m, memory: 128Mi}
+          limits: {memory: 512Mi}
+
+  postgres:
+    serviceAccount:
+      identifier: postgres
+    pod:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+    containers:
+      main:
+        image:
+          repository: postgres
+          tag: 18.7-alpine
+        env:
+          POSTGRES_DB: chessdb
+          POSTGRES_USER: chess
+          PGDATA: /var/lib/postgresql/data/pgdata18
+          POSTGRES_PASSWORD:
+            valueFrom:
+              secretKeyRef:
+                name: chess-secrets
+                key: DB_PASSWORD
+        probes:
+          liveness:
+            custom: true
+            spec:
+              exec:
+                command: [sh, -c, "pg_isready -U chess -d chessdb"]
+              periodSeconds: 10
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests: {cpu: 50m, memory: 128Mi}
+          limits: {memory: 512Mi}
+
+service:
+  web:
+    controller: web
+    ports:
+      http:
+        port: 8080
+  bridge:
+    controller: bridge
+    ports:
+      ws:
+        port: 6080
+  server:
+    controller: server
+    ports:
+      tcp:
+        port: 500
+  postgres:
+    controller: postgres
+    ports:
+      http:
+        port: 5432
+
+ingress:
+  web:
+    forceRename: chess-web
+    enabled: true
+    className: traefik
+    hosts:
+      - host: chess.roeybenarieh.top
+        paths:
+          - path: /
+            pathType: Prefix
+            service:
+              identifier: web
+              port: http
+
+persistence:
+  tmp:
+    type: emptyDir
+    advancedMounts:
+      web:
+        main:
+          - path: /tmp
+      postgres:
+        main:
+          - path: /tmp
+  cache:
+    type: emptyDir
+    advancedMounts:
+      web:
+        main:
+          - path: /var/cache/nginx
+  work:
+    type: emptyDir
+    advancedMounts:
+      server:
+        main:
+          - path: /work
+        copy-captcha:
+          - path: /work
+  data:
+    existingClaim: chess-postgres
+    advancedMounts:
+      postgres:
+        main:
+          - path: /var/lib/postgresql/data
+  init:
+    type: configMap
+    name: chess-init
+    advancedMounts:
+      postgres:
+        main:
+          - path: /docker-entrypoint-initdb.d
+            readOnly: true
+  run:
+    type: emptyDir
+    advancedMounts:
+      postgres:
+        main:
+          - path: /var/run/postgresql
