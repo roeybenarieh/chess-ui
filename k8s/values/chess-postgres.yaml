@@ -1,0 +1,70 @@
+controllers:
+  main:
+    containers:
+      main:
+        image:
+          repository: postgres
+          tag: 18.7-alpine
+        env:
+          POSTGRES_DB: chessdb
+          POSTGRES_USER: chess
+          PGDATA: /var/lib/postgresql/data/pgdata18
+          POSTGRES_PASSWORD:
+            valueFrom:
+              secretKeyRef:
+                name: chess-secrets
+                key: DB_PASSWORD
+        probes:
+          liveness:
+            custom: true
+            spec:
+              exec:
+                command: [sh, -c, "pg_isready -U chess -d chessdb"]
+              periodSeconds: 10
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests: {cpu: 50m, memory: 128Mi}
+          limits: {memory: 512Mi}
+
+defaultPodOptions:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    fsGroup: 70
+    seccompProfile:
+      type: RuntimeDefault
+
+service:
+  main:
+    controller: main
+    ports:
+      http:
+        port: 5432
+
+persistence:
+  data:
+    type: persistentVolumeClaim
+    accessMode: ReadWriteOnce
+    size: 5Gi
+    globalMounts:
+      - path: /var/lib/postgresql/data
+  init:
+    type: configMap
+    name: chess-init
+    globalMounts:
+      - path: /docker-entrypoint-initdb.d
+        readOnly: true
+  run:
+    type: emptyDir
+    globalMounts:
+      - path: /var/run/postgresql
+  tmp:
+    type: emptyDir
+    globalMounts:
+      - path: /tmp
