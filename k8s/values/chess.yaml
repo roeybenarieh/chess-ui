@@ -13,6 +13,8 @@ controllers:
       identifier: web
     pod:
       automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: ghcr-pull
       securityContext:
         runAsNonRoot: true
         runAsUser: 101
@@ -39,6 +41,8 @@ controllers:
       identifier: bridge
     pod:
       automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: ghcr-pull
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -64,6 +68,8 @@ controllers:
       identifier: server
     pod:
       automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: ghcr-pull
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
